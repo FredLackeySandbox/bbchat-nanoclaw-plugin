@@ -1,0 +1,38 @@
+name: bbchat-nanoclaw-agents
+
+services:
+  nanoclaw-edsger:
+    image: bbchat-nanoclaw-base:latest
+    container_name: nanoclaw-edsger
+    restart: unless-stopped
+    env_file:
+      - ./data/edsger/.env
+    environment:
+      - NANOCLAW_AGENT_FOLDER=edsger
+      - NANOCLAW_AGENT_NAME=Edsger Dijkstra
+      - NANOCLAW_RUNTIME_DRIVER=openrouter-inprocess
+      - BBCHAT_AUTO_WIRE_AGENT=edsger
+    volumes:
+      - ./data/edsger:/agent-data
+    networks:
+      - botbrain-local_default
+
+  nanoclaw-barbara:
+    image: bbchat-nanoclaw-base:latest
+    container_name: nanoclaw-barbara
+    restart: unless-stopped
+    env_file:
+      - ./data/barbara/.env
+    environment:
+      - NANOCLAW_AGENT_FOLDER=barbara
+      - NANOCLAW_AGENT_NAME=Barbara Liskov
+      - NANOCLAW_RUNTIME_DRIVER=openrouter-inprocess
+      - BBCHAT_AUTO_WIRE_AGENT=barbara
+    volumes:
+      - ./data/barbara:/agent-data
+    networks:
+      - botbrain-local_default
+
+networks:
+  botbrain-local_default:
+    external: true
