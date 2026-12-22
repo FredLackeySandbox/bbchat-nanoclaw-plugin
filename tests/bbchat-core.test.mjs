@@ -8,6 +8,7 @@ import {
   extractMentionedHandles,
   extractMessageText,
   formatRoomContext,
+  isInternalNotice,
   isMentioned,
   isNoReply,
   markdownToRichText,
@@ -23,6 +24,18 @@ describe('bbchat-core helpers', () => {
     assert.equal(isNoReply('   '), true);
     assert.equal(isNoReply('Hello Alice!'), false);
     assert.equal(cleanReplyText('<think>plan</think>Hello!'), 'Hello!');
+    assert.equal(isInternalNotice('Compressing context...'), true);
+    assert.equal(isInternalNotice('Compressing context...\n\nContext compacted.'), true);
+    assert.equal(isInternalNotice('Unable to compact context.'), true);
+    assert.equal(
+      isInternalNotice('⚠️ Error: Cannot reach the model provider at https://openrouter.ai/api/v1/chat/completions.\nDetail line'),
+      true,
+    );
+    assert.equal(
+      isInternalNotice('The model request failed. Check the provider configuration or service status and try again.'),
+      true,
+    );
+    assert.equal(isInternalNotice('Hello! Compressing context in distributed systems is interesting.'), false);
   });
 
   it('extracts text from plain_text, blocks, and attachments', () => {

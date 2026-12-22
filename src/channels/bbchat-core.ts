@@ -74,6 +74,67 @@ export function cleanReplyText(raw: string): string {
   return text;
 }
 
+const INTERNAL_NOTICE_PREFIXES = [
+  '⚡ interrupting current task',
+  '↪ redirected current run',
+  '[interrupt:',
+  'stopped before this turn started.',
+  'operation interrupted: retrying empty response',
+  '💾 self-improvement review',
+];
+
+const EXACT_STATUS_PHRASES = [
+  'compressing context',
+  'context compacted',
+  'context compressed',
+  'unable to compact context',
+  'failed to compact context',
+  'compacting context',
+  'compacting conversation',
+  'compacting history',
+  'compacting session',
+  'compacting memory',
+  'conversation compacted',
+  'session compacted',
+  'summarizing context',
+  'summarizing conversation',
+];
+
+const PROVIDER_ERROR_PREFIXES = [
+  '⚠️ error:',
+  '⚠ error:',
+  '❌ error:',
+  'the model request failed.',
+  'cannot reach the model provider',
+  'failed to reach model provider',
+  'model provider error',
+  'provider error:',
+  'upstream provider error',
+  'llm request failed',
+  'api request failed',
+];
+
+function lineIsStatusNotice(ln: string): boolean {
+  if (INTERNAL_NOTICE_PREFIXES.some((p) => ln.startsWith(p))) return true;
+  if (PROVIDER_ERROR_PREFIXES.some((p) => ln.startsWith(p))) return true;
+  return EXACT_STATUS_PHRASES.some(
+    (phrase) =>
+      ln === phrase ||
+      (ln.startsWith(phrase) && '.!:([—-'.includes(ln[phrase.length] ?? '')),
+  );
+}
+
+/** True when text is a harness health/compaction/provider-error notice that should stay in logs. */
+export function isInternalNotice(raw: string): boolean {
+  const lines = String(raw || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim().toLowerCase())
+    .filter(Boolean);
+  if (lines.length === 0) return false;
+  if (PROVIDER_ERROR_PREFIXES.some((p) => lines[0]!.startsWith(p))) return true;
+  return lines.every(lineIsStatusNotice);
+}
+
 /** True when the agent chose to stay silent (`NO_REPLY` / `[[NO_REPLY]]` / empty). */
 export function isNoReply(raw: string): boolean {
   const cleaned = cleanReplyText(raw);

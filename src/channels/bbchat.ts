@@ -45,6 +45,7 @@ import {
   extractMentionedHandles,
   extractMessageText,
   formatRoomContext,
+  isInternalNotice,
   isMentioned,
   isNoReply,
   markdownToRichText,
@@ -505,7 +506,7 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
     }
 
     const body = extractMessageText(msg);
-    if (!body) return;
+    if (!body || isInternalNotice(body)) return;
 
     if (!usersById.has(authorId)) {
       await refreshUsers();
@@ -696,6 +697,14 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
 
       if (isNoReply(rawText)) {
         log.info('bbchat: suppressed NO_REPLY turn', { channelId, threadId });
+        return undefined;
+      }
+      if (isInternalNotice(rawText)) {
+        log.warn('bbchat: suppressed internal health/provider notice', {
+          channelId,
+          threadId,
+          preview: rawText.trim().split(/\r?\n/)[0]?.slice(0, 140),
+        });
         return undefined;
       }
 
