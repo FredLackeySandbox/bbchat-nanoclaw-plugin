@@ -528,6 +528,10 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
       await refreshUsers();
     }
     const channel = await getOrFetchChannel(msg.channel_id);
+    const memberIds = channelParticipantIds(channel);
+    if (selfUser.id && memberIds.length > 0 && !memberIds.includes(selfUser.id)) {
+      return;
+    }
     const threadRootId = msg.thread_root_id ?? null;
     const mentionedHandles = extractMentionedHandles(body);
     const mentioned = isMentioned(body, selfUser.handle);
