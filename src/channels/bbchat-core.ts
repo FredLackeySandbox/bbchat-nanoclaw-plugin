@@ -37,14 +37,18 @@ export interface BbChatMessage {
 export interface RoomContextInput {
   selfName: string;
   selfHandle: string;
+  channelId?: string;
   channelKind: string;
-  channelName: string;
+  channelName?: string;
   participants: string[];
   senderLabel: string;
   mentionedHandles: string[];
   threadRootId: string | null;
   body: string;
   historyLines?: string[];
+  isBatch?: boolean;
+  isSessionInit?: boolean;
+  membersUpdated?: boolean;
 }
 
 const NO_REPLY_PATTERNS = [
@@ -399,34 +403,64 @@ export function isMentioned(text: string, selfHandle: string): boolean {
   );
 }
 
+export const MAX_INLINE_MEMBERS = 20;
+
+export function formatRoomIdLabel(channelKind: string, channelId = '', channelName = ''): string {
+  const kind = String(channelKind || 'public');
+  const idPart = channelId ? ` id=${channelId}` : '';
+  if (kind === 'direct' || kind === 'dm') return `dm${idPart}`;
+  if (kind === 'group_direct' || kind === 'group_dm') return `group_dm${idPart}`;
+  const slug = String(channelName || '').replace(/^#/, '').trim();
+  if (kind === 'private') return `${slug ? `private:#${slug}` : 'private'}${idPart}`;
+  return `${slug ? `#${slug}` : kind}${idPart}`;
+}
+
+export function formatMembersSummary(participants: string[] = [], maxInline = MAX_INLINE_MEMBERS): string {
+  const unique = [...new Set(participants.map((p) => String(p || '').trim()).filter(Boolean))].sort();
+  if (unique.length === 0) return '';
+  if (unique.length > maxInline) return `${unique.length} members`;
+  return unique.join(', ');
+}
+
 /**
- * Format an unbiased full-name room context header so multi-participant rooms
- * have clear visibility into who is present, who spoke, and who was tagged,
- * without biasing the model away from answering organic group messages.
+ * Format compact session-init + lightweight per-turn BotBrain Chat prompts.
+ *
+ * - Turn 1 (`isSessionInit=true`): emits a single `[bbchat session: ...]` header anchored by channel ID.
+ * - Membership change (`membersUpdated=true`): emits a 1-line `[bbchat members: ...]` delta.
+ * - Subsequent turns: emits only `Sender (@handle): message` (plus `[mentions: ...]` if present).
  */
 export function formatRoomContext(input: RoomContextInput): string {
-  const parts: string[] = [
-    `you=${input.selfName} (@${input.selfHandle})`,
-    `room=${input.channelKind} ("${input.channelName}")`,
-  ];
-  if (input.participants.length > 0) {
-    parts.push(`participants=${input.participants.join(', ')}`);
-  }
-  parts.push(`sender=${input.senderLabel}`);
-  if (input.mentionedHandles.length > 0) {
-    parts.push(`mentions=${input.mentionedHandles.map((h) => `@${h}`).join(', ')}`);
-  }
-  if (input.threadRootId) {
-    parts.push(`thread=${input.threadRootId}`);
+  const isSessionInit = input.isSessionInit ?? true;
+  const membersSummary = formatMembersSummary(input.participants);
+  const lines: string[] = [];
+
+  if (isSessionInit) {
+    const parts: string[] = [
+      `you=${input.selfName} (@${input.selfHandle})`,
+      `room=${formatRoomIdLabel(input.channelKind, input.channelId ?? '', input.channelName ?? '')}`,
+    ];
+    if (membersSummary) parts.push(`members=${membersSummary}`);
+    if (input.threadRootId) parts.push(`thread=${input.threadRootId}`);
+    lines.push(`[bbchat session: ${parts.join(' | ')}]`);
+  } else if (input.membersUpdated && membersSummary) {
+    lines.push(`[bbchat members: ${membersSummary}]`);
   }
 
-  const lines: string[] = [`[bbchat context: ${parts.join(' | ')}]`];
   if (input.historyLines && input.historyLines.length > 0) {
     lines.push('[recent room messages]');
     for (const h of input.historyLines) lines.push(h);
     lines.push('[new message(s)]');
   }
-  lines.push(input.body);
+
+  if (input.mentionedHandles.length > 0) {
+    lines.push(`[mentions: ${input.mentionedHandles.map((h) => `@${h}`).join(', ')}]`);
+  }
+
+  if (input.isBatch) {
+    lines.push(input.body);
+  } else {
+    lines.push(input.senderLabel ? `${input.senderLabel}: ${input.body}` : input.body);
+  }
   return lines.join('\n');
 }
 

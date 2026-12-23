@@ -68,10 +68,11 @@ describe('bbchat-core helpers', () => {
     assert.equal(isMentioned('Hey @barbara only', 'edsger'), false);
   });
 
-  it('formats unbiased full-name room context headers', () => {
-    const out = formatRoomContext({
+  it('formats compact session-init + lightweight turn envelopes', () => {
+    const init = formatRoomContext({
       selfName: 'Edsger Dijkstra',
       selfHandle: 'edsger',
+      channelId: '01a2a281-0000-0000-0000-000000000001',
       channelKind: 'group_dm',
       channelName: 'Edsger Dijkstra, Barbara Liskov',
       participants: ['Alice (@alice)', 'Edsger Dijkstra (@edsger)', 'Barbara Liskov (@barbara)'],
@@ -79,11 +80,27 @@ describe('bbchat-core helpers', () => {
       mentionedHandles: [],
       threadRootId: null,
       body: 'Good afternoon team!',
+      isSessionInit: true,
     });
-    assert.match(out, /you=Edsger Dijkstra \(@edsger\)/);
-    assert.match(out, /room=group_dm/);
-    assert.match(out, /participants=Alice \(@alice\), Edsger Dijkstra \(@edsger\), Barbara Liskov \(@barbara\)/);
-    assert.match(out, /Good afternoon team!$/);
+    assert.equal(
+      init,
+      '[bbchat session: you=Edsger Dijkstra (@edsger) | room=group_dm id=01a2a281-0000-0000-0000-000000000001 | members=Alice (@alice), Barbara Liskov (@barbara), Edsger Dijkstra (@edsger)]\nAlice (@alice): Good afternoon team!',
+    );
+
+    const delta = formatRoomContext({
+      selfName: 'Edsger Dijkstra',
+      selfHandle: 'edsger',
+      channelId: '01a2a281-0000-0000-0000-000000000001',
+      channelKind: 'group_dm',
+      participants: ['Alice (@alice)', 'Edsger Dijkstra (@edsger)', 'Barbara Liskov (@barbara)'],
+      senderLabel: 'Barbara Liskov (@barbara)',
+      mentionedHandles: [],
+      threadRootId: null,
+      body: 'Hi Alice!',
+      isSessionInit: false,
+      membersUpdated: false,
+    });
+    assert.equal(delta, 'Barbara Liskov (@barbara): Hi Alice!');
   });
 
   it('coalesces leading-edge immediately and trailing bursts into one batch', async () => {

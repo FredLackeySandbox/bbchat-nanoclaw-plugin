@@ -44,6 +44,7 @@ import {
   cleanReplyText,
   extractMentionedHandles,
   extractMessageText,
+  formatMembersSummary,
   formatRoomContext,
   isInternalNotice,
   isMentioned,
@@ -159,6 +160,7 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
   const channelsById = new Map<string, BbChatChannel>();
   const participatedThreads = new Set<string>();
   const seenBackfillKeys = new Set<string>();
+  const initializedSessions = new Map<string, string>();
   const seenMessageIds = new Set<string>();
   const wiredPlatformIds = new Set<string>();
 
@@ -386,6 +388,7 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
     timestamp: string,
     isGroup: boolean,
     excludeBackfillIds: Set<string>,
+    isBatch = false,
   ): Promise<void> {
     if (!setupCfg || !selfUser) return;
     const platformId = toPlatformId(channel.id);
@@ -398,18 +401,30 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
       ? await fetchBackfillLines(channel.id, threadRootId, excludeBackfillIds)
       : [];
 
+    const participants = participantLabels(channel);
+    const sessionKey = threadRootId ? `${channel.id}:thread:${threadRootId}` : channel.id;
+    const membersSig = formatMembersSummary(participants);
+    const prevSig = initializedSessions.get(sessionKey);
+    const isSessionInit = prevSig === undefined;
+    const membersUpdated = !isSessionInit && prevSig !== membersSig;
+    if (isGroup) initializedSessions.set(sessionKey, membersSig);
+
     const text = isGroup
       ? formatRoomContext({
           selfName: selfUser.display_name,
           selfHandle: selfUser.handle,
+          channelId: channel.id,
           channelKind: roomKindLabel(channel.kind),
-          channelName: chName,
-          participants: participantLabels(channel),
+          channelName: channel.name ? channel.name.trim() : '',
+          participants,
           senderLabel,
           mentionedHandles,
           threadRootId,
           body,
           historyLines,
+          isBatch,
+          isSessionInit,
+          membersUpdated,
         })
       : body;
 
@@ -452,7 +467,7 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
       return;
     }
 
-    const combinedBody = items.map((i) => `${i.senderLabel}: ${i.body}`).join('\n');
+    const combinedBody = items.map((i) => `- ${i.senderLabel}: ${i.body}`).join('\n');
     const allMentions = [...new Set(items.flatMap((i) => i.mentionedHandles))];
     const anyMention = items.some((i) => i.isMention);
     await dispatchToNanoClaw(
@@ -467,6 +482,7 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
       normalizeIsoTimestamp(last.msg.created_at),
       true,
       excludeIds,
+      true,
     );
   }
 
