@@ -3,6 +3,75 @@
  * Kept independent of NanoClaw host modules so it can be unit-tested standalone
  * as well as imported directly by `src/channels/bbchat.ts`.
  */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export const BBCHAT_CLIENT_ID = 'bbchat-nanoclaw/0.1.0';
+export const INSTALLATION_ID_FILENAME = '.bbchat-installation-id';
+const INSTALLATION_ID_RE = /^[A-Za-z0-9]{6,16}$/;
+
+export function normalizeInstallationId(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = String(raw).trim().toUpperCase();
+  return INSTALLATION_ID_RE.test(cleaned) ? cleaned : null;
+}
+
+export function resolveNanoClawStateDir(explicitDir = ''): string {
+  const explicit = String(explicitDir || '').trim();
+  if (explicit) return explicit;
+  const envDir = (process.env.BBCHAT_STATE_DIR || process.env.NANOCLAW_DATA_DIR || '').trim();
+  if (envDir) return envDir;
+  if (fs.existsSync('/agent-data/data')) return '/agent-data/data';
+  const localData = path.resolve('data');
+  if (fs.existsSync(localData)) return localData;
+  return path.join(os.homedir(), '.nanoclaw');
+}
+
+export function loadInstallationId(
+  stateDir = '',
+  envOverride?: string | null,
+): string | null {
+  for (const candidate of [envOverride, process.env.BBCHAT_INSTALLATION_ID]) {
+    const norm = normalizeInstallationId(candidate);
+    if (norm) return norm;
+  }
+  try {
+    const filePath = path.join(resolveNanoClawStateDir(stateDir), INSTALLATION_ID_FILENAME);
+    if (fs.existsSync(filePath)) {
+      return normalizeInstallationId(fs.readFileSync(filePath, 'utf8'));
+    }
+  } catch {
+    /* ignore read errors */
+  }
+  return null;
+}
+
+export function saveInstallationId(
+  stateDir: string,
+  raw: string | null | undefined,
+): string | null {
+  const norm = normalizeInstallationId(raw);
+  if (!norm) return null;
+  try {
+    const dir = resolveNanoClawStateDir(stateDir);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, INSTALLATION_ID_FILENAME), `${norm}\n`, 'utf8');
+  } catch {
+    /* ignore write errors */
+  }
+  return norm;
+}
+
+export function buildWsHelloFrame(
+  clientId = BBCHAT_CLIENT_ID,
+  installationId?: string | null,
+): { type: 'hello'; client: string; installation_id?: string } {
+  const norm = normalizeInstallationId(installationId);
+  return norm
+    ? { type: 'hello', client: clientId, installation_id: norm }
+    : { type: 'hello', client: clientId };
+}
 
 export interface BbChatUser {
   id: string;

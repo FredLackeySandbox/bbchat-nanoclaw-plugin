@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 
 import {
+  BBCHAT_CLIENT_ID,
   BurstGuard,
   GroupCoalescer,
+  buildWsHelloFrame,
   cleanReplyText,
   computeStaggerDelayMs,
   extractMentionedHandles,
@@ -16,8 +19,11 @@ import {
   isInternalNotice,
   isMentioned,
   isNoReply,
+  loadInstallationId,
   markdownToRichText,
+  normalizeInstallationId,
   normalizeIsoTimestamp,
+  saveInstallationId,
 } from '../src/channels/bbchat-core.ts';
 
 describe('bbchat-core helpers', () => {
@@ -233,5 +239,37 @@ describe('bbchat-core helpers', () => {
     assert.equal(guard.allow('r1', 3000), false);
     assert.equal(guard.allow('r2', 3000), true);
     assert.equal(guard.allow('r1', 12000), true);
+  });
+
+  it('normalizes, persists, and frames client & installation IDs', () => {
+    assert.equal(BBCHAT_CLIENT_ID, 'bbchat-nanoclaw/0.1.0');
+    assert.equal(normalizeInstallationId('  k7m9p2x4qr\n'), 'K7M9P2X4QR');
+    assert.equal(normalizeInstallationId('short'), null);
+    assert.equal(normalizeInstallationId('bad-id!'), null);
+    assert.equal(normalizeInstallationId('A'.repeat(17)), null);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bbchat-nanoclaw-test-'));
+    try {
+      assert.equal(loadInstallationId(tmpDir), null);
+      assert.equal(saveInstallationId(tmpDir, 'k7m9p2x4qr'), 'K7M9P2X4QR');
+      assert.equal(
+        fs.readFileSync(path.join(tmpDir, '.bbchat-installation-id'), 'utf8').trim(),
+        'K7M9P2X4QR',
+      );
+      assert.equal(loadInstallationId(tmpDir), 'K7M9P2X4QR');
+      assert.equal(loadInstallationId(tmpDir, 'abc12345'), 'ABC12345');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    assert.deepEqual(buildWsHelloFrame(BBCHAT_CLIENT_ID, null), {
+      type: 'hello',
+      client: 'bbchat-nanoclaw/0.1.0',
+    });
+    assert.deepEqual(buildWsHelloFrame(BBCHAT_CLIENT_ID, 'k7m9p2x4qr'), {
+      type: 'hello',
+      client: 'bbchat-nanoclaw/0.1.0',
+      installation_id: 'K7M9P2X4QR',
+    });
   });
 });

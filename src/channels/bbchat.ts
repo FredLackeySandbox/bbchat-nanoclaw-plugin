@@ -39,8 +39,10 @@ import type {
   ResolvedConversation,
 } from './adapter.js';
 import {
+  BBCHAT_CLIENT_ID,
   BurstGuard,
   GroupCoalescer,
+  buildWsHelloFrame,
   cleanReplyText,
   computeStaggerDelayMs,
   extractMentionedHandles,
@@ -52,8 +54,12 @@ import {
   isInternalNotice,
   isMentioned,
   isNoReply,
+  loadInstallationId,
   markdownToRichText,
+  normalizeInstallationId,
   normalizeIsoTimestamp,
+  resolveNanoClawStateDir,
+  saveInstallationId,
   type BbChatActiveTyper,
   type BbChatChannel,
   type BbChatMessage,
@@ -75,6 +81,8 @@ const ENV_KEYS = [
   'BBCHAT_MAX_BURST_REPLIES',
   'BBCHAT_HISTORY_LIMIT',
   'BBCHAT_AUTO_WIRE_AGENT',
+  'BBCHAT_INSTALLATION_ID',
+  'BBCHAT_STATE_DIR',
 ] as const;
 
 export const BBCHAT_DEFAULTS: ChannelDefaults = {
@@ -107,6 +115,8 @@ interface BbChatConfig {
   maxBurstReplies: number;
   historyLimit: number;
   autoWireAgent: string;
+  installationId: string | null;
+  stateDir: string;
 }
 
 interface PendingGroupMessage {
@@ -153,6 +163,8 @@ function readConfig(): BbChatConfig | null {
     maxBurstReplies: parseNonNeg(get('BBCHAT_MAX_BURST_REPLIES'), 4),
     historyLimit: Math.max(1, Number.parseInt(get('BBCHAT_HISTORY_LIMIT') || '15', 10) || 15),
     autoWireAgent: get('BBCHAT_AUTO_WIRE_AGENT'),
+    installationId: normalizeInstallationId(get('BBCHAT_INSTALLATION_ID')),
+    stateDir: resolveNanoClawStateDir(get('BBCHAT_STATE_DIR')),
   };
 }
 
@@ -172,6 +184,7 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectAttempt = 0;
   let lastSeq = 0;
+  let installationId: string | null = loadInstallationId(cfg.stateDir, cfg.installationId);
 
   let selfUser: BbChatUser | null = null;
   const usersById = new Map<string, BbChatUser>();
@@ -262,16 +275,27 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
     },
   );
 
+  function captureInstallationId(raw: string | null | undefined): void {
+    if (installationId) return;
+    const norm = saveInstallationId(cfg.stateDir, raw);
+    if (norm) installationId = norm;
+  }
+
   async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
     const url = `${cfg.baseUrl}${path}`;
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${cfg.token}`,
+      'X-BBChat-Client': BBCHAT_CLIENT_ID,
+      'User-Agent': BBCHAT_CLIENT_ID,
+      ...(installationId ? { 'X-BBChat-Installation-Id': installationId } : {}),
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    };
     const res = await fetch(url, {
       method,
-      headers: {
-        Authorization: `Bearer ${cfg.token}`,
-        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-      },
+      headers,
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
+    captureInstallationId(res.headers.get('x-bbchat-installation-id'));
     if (!res.ok) {
       const detail = await res.text().catch(() => '');
       throw new Error(`BotBrain Chat ${method} ${path} failed (${res.status}): ${detail.slice(0, 300)}`);
@@ -766,6 +790,11 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
     socket.addEventListener('open', () => {
       connected = true;
       reconnectAttempt = 0;
+      try {
+        socket.send(JSON.stringify(buildWsHelloFrame(BBCHAT_CLIENT_ID, installationId)));
+      } catch {
+        /* ignore */
+      }
       log.info('BotBrain Chat WebSocket live', {
         handle: selfUser?.handle,
         baseUrl: cfg.baseUrl,
@@ -838,7 +867,13 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
       setupCfg = config;
       stopped = false;
 
-      const meRaw = await api<BbChatUser | { user?: BbChatUser }>('GET', '/v1/auth/whoami');
+      const meRaw = await api<BbChatUser | { user?: BbChatUser; installation_id?: string }>(
+        'GET',
+        '/v1/auth/whoami',
+      );
+      if (meRaw && typeof meRaw === 'object' && 'installation_id' in meRaw) {
+        captureInstallationId(meRaw.installation_id);
+      }
       const me = 'user' in meRaw && meRaw.user ? meRaw.user : (meRaw as BbChatUser);
       selfUser = {
         id: me.id,
