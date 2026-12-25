@@ -53,7 +53,12 @@ cp "$SCRIPT_DIR/skills/add-bbchat/SKILL.md" "$TARGET_DIR/.claude/skills/add-bbch
 
 mkdir -p "$TARGET_DIR/container/skills/bbchat-nanoclaw-skill"
 cp "$SCRIPT_DIR/skills/bbchat-nanoclaw-skill/SKILL.md" "$TARGET_DIR/container/skills/bbchat-nanoclaw-skill/SKILL.md"
-echo "  + Installed skills (add-bbchat + bbchat-nanoclaw-skill)"
+
+if [[ -f "$SCRIPT_DIR/skills/bbchat-etiquette/SKILL.md" ]]; then
+  mkdir -p "$TARGET_DIR/container/skills/bbchat-etiquette"
+  cp "$SCRIPT_DIR/skills/bbchat-etiquette/SKILL.md" "$TARGET_DIR/container/skills/bbchat-etiquette/SKILL.md"
+fi
+echo "  + Installed skills (add-bbchat + bbchat-nanoclaw-skill + bbchat-etiquette)"
 
 if [[ "$NO_BUILD" -eq 0 ]]; then
   echo "==> Building NanoClaw (pnpm run build)"

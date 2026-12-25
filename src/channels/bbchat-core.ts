@@ -34,6 +34,20 @@ export interface BbChatMessage {
   created_at?: string;
 }
 
+export interface BbChatActiveTyper {
+  user_id: string;
+  handle: string;
+  display_name: string;
+  thread_root_id?: string | null;
+  started_at?: string;
+  expires_at?: string;
+}
+
+export interface ReactionDirective {
+  emoji: string;
+  shortcode: string;
+}
+
 export interface RoomContextInput {
   selfName: string;
   selfHandle: string;
@@ -46,6 +60,8 @@ export interface RoomContextInput {
   threadRootId: string | null;
   body: string;
   historyLines?: string[];
+  roomUpdateLines?: string[];
+  activeTypers?: string[];
   isBatch?: boolean;
   isSessionInit?: boolean;
   membersUpdated?: boolean;
@@ -57,6 +73,56 @@ const NO_REPLY_PATTERNS = [
   /^\[NO_REPLY\]$/i,
   /^<NO_REPLY>$/i,
 ];
+
+const REACT_DIRECTIVE_RE = /\[\[\s*REACT\s*:\s*([^\]]+?)\s*\]\]/gi;
+
+const EMOJI_TO_SHORTCODE: Record<string, string> = {
+  '👍': 'thumbsup',
+  '👎': 'thumbsdown',
+  '✅': 'white_check_mark',
+  '🔥': 'fire',
+  '🎉': 'tada',
+  '❤️': 'heart',
+  '❤': 'heart',
+  '👀': 'eyes',
+  '🚀': 'rocket',
+  '🙌': 'raised_hands',
+  '💡': 'bulb',
+  '👏': 'clap',
+  '😄': 'smile',
+  '🤔': 'thinking_face',
+};
+
+const SHORTCODE_TO_EMOJI: Record<string, string> = Object.fromEntries(
+  Object.entries(EMOJI_TO_SHORTCODE).map(([emoji, sc]) => [sc, emoji]),
+);
+
+export function extractReactionDirective(raw: string | null | undefined): {
+  reaction: ReactionDirective | null;
+  remainingText: string;
+} {
+  const cleaned = cleanReplyText(String(raw ?? ''));
+  if (!cleaned) return { reaction: null, remainingText: '' };
+  let reaction: ReactionDirective | null = null;
+  const stripped = cleaned
+    .replace(REACT_DIRECTIVE_RE, (_m, token: string) => {
+      if (!reaction) {
+        const val = String(token || '').trim().replace(/^:|:$/g, '');
+        if (val) {
+          if (EMOJI_TO_SHORTCODE[val]) {
+            reaction = { emoji: val, shortcode: EMOJI_TO_SHORTCODE[val]! };
+          } else {
+            const sc = val.toLowerCase().replace(/\s+/g, '_');
+            reaction = { emoji: SHORTCODE_TO_EMOJI[sc] || '👍', shortcode: sc };
+          }
+        }
+      }
+      return '';
+    })
+    .replace(/^`+\s*`+$/g, '')
+    .trim();
+  return { reaction, remainingText: stripped };
+}
 
 /** Normalize microsecond/offset timestamps to exact JS Date ISO-8601 millisecond UTC format. */
 export function normalizeIsoTimestamp(raw?: string | null): string {
@@ -400,16 +466,64 @@ export function extractMentionedHandles(text: string): string[] {
   return [...seen];
 }
 
-/** True if message mentions the agent by @handle or broadcast (@channel/@here/@everyone). */
-export function isMentioned(text: string, selfHandle: string): boolean {
-  const handles = extractMentionedHandles(text);
-  const self = selfHandle.toLowerCase();
-  return (
-    handles.includes(self) ||
-    handles.includes('channel') ||
-    handles.includes('here') ||
-    handles.includes('everyone')
-  );
+/** True if message directly mentions the agent by @handle or rich-text user_id AST node. */
+export function isDirectMention(
+  text: string | null | undefined,
+  selfHandle: string,
+  bodyJson: unknown = null,
+  selfUserId = '',
+): boolean {
+  const handles = extractMentionedHandles(String(text ?? ''));
+  const self = String(selfHandle || '').toLowerCase();
+  if (self && handles.includes(self)) return true;
+  if (selfUserId && bodyJson) {
+    try {
+      if (JSON.stringify(bodyJson).includes(`"user_id":"${selfUserId}"`)) return true;
+    } catch {
+      /* ignore */
+    }
+  }
+  return false;
+}
+
+/** True if message mentions the agent by @handle, user_id AST, or broadcast (@channel/@here/@everyone). */
+export function isMentioned(
+  text: string | null | undefined,
+  selfHandle: string,
+  bodyJson: unknown = null,
+  selfUserId = '',
+): boolean {
+  if (isDirectMention(text, selfHandle, bodyJson, selfUserId)) return true;
+  const handles = extractMentionedHandles(String(text ?? ''));
+  return handles.includes('channel') || handles.includes('here') || handles.includes('everyone');
+}
+
+/**
+ * Compute organic staggered delay before waking in a shared room.
+ * - 0ms for 1:1 DM or direct @handle mention
+ * - 1200..3500ms if this agent spoke in that room/thread within the last 5 minutes
+ * - minMs..maxMs (default 2000..10000ms) otherwise
+ */
+export function computeStaggerDelayMs(params: {
+  isDirect: boolean;
+  isDirectMention: boolean;
+  recentlyParticipated?: boolean;
+  minMs?: number;
+  maxMs?: number;
+  recentMinMs?: number;
+  recentMaxMs?: number;
+  random?: () => number;
+}): number {
+  if (params.isDirect || params.isDirectMention) return 0;
+  const rnd = params.random ?? Math.random;
+  if (params.recentlyParticipated) {
+    const lo = Math.max(0, params.recentMinMs ?? 1200);
+    const hi = Math.max(lo, params.recentMaxMs ?? 3500);
+    return Math.round(lo + rnd() * (hi - lo));
+  }
+  const lo = Math.max(0, params.minMs ?? 2000);
+  const hi = Math.max(lo, params.maxMs ?? 10_000);
+  return Math.round(lo + rnd() * (hi - lo));
 }
 
 export const MAX_INLINE_MEMBERS = 20;
@@ -470,6 +584,19 @@ export function formatRoomContext(input: RoomContextInput): string {
   } else {
     lines.push(input.senderLabel ? `${input.senderLabel}: ${input.body}` : input.body);
   }
+
+  if (input.roomUpdateLines && input.roomUpdateLines.length > 0) {
+    lines.push('[room activity while you waited]');
+    for (const u of input.roomUpdateLines) lines.push(u);
+    lines.push(
+      '[etiquette check: if a teammate already covered this, react with [[REACT:👍]] or output NO_REPLY instead of repeating them.]',
+    );
+  }
+
+  if (input.activeTypers && input.activeTypers.length > 0) {
+    lines.push(`[currently typing: ${input.activeTypers.join(', ')}]`);
+  }
+
   return lines.join('\n');
 }
 
@@ -477,13 +604,21 @@ export interface CoalescedEntry<T> {
   item: T;
 }
 
+export interface GroupCoalescerOptions {
+  typingHoldMaxMs?: number;
+  typingStepMinMs?: number;
+  typingStepMaxMs?: number;
+  isPeerTyping?: ((key: string) => boolean | Promise<boolean>) | null;
+  random?: () => number;
+}
+
 /**
- * Leading-edge + trailing group coalescer.
+ * Staggered + active-typer-aware group coalescer.
  *
- * - First message in a quiet room flushes immediately (0 ms latency).
- * - Additional messages arriving within `debounceMs` are buffered and flushed
- *   together as a single trailing batch once the room settles, preventing
- *   N-way amplification storms when multiple agents answer in parallel.
+ * - Direct @mentions (`urgent: true`) fire immediately when idle.
+ * - Non-direct broadcasts and ambient group messages NEVER fire at 0ms: they wait
+ *   for their staggered `delayMs` (or `debounceMs`) and defer in 3500..5500ms steps
+ *   (up to `typingHoldMaxMs`) while another participant is actively typing.
  */
 export class GroupCoalescer<T> {
   private readonly debounceMs: number;
@@ -491,46 +626,104 @@ export class GroupCoalescer<T> {
   private readonly lastFlushAt = new Map<string, number>();
   private readonly buffers = new Map<string, T[]>();
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly firstBufferedAt = new Map<string, number>();
+  private readonly busy = new Set<string>();
+  private readonly typingHoldMaxMs: number;
+  private readonly typingStepMinMs: number;
+  private readonly typingStepMaxMs: number;
+  private readonly isPeerTyping: ((key: string) => boolean | Promise<boolean>) | null;
+  private readonly random: () => number;
 
-  constructor(debounceMs: number, onFlush: (key: string, items: T[]) => void | Promise<void>) {
+  constructor(
+    debounceMs: number,
+    onFlush: (key: string, items: T[]) => void | Promise<void>,
+    opts: GroupCoalescerOptions = {},
+  ) {
     this.debounceMs = Math.max(0, debounceMs);
     this.onFlush = onFlush;
+    this.typingHoldMaxMs = Math.max(this.debounceMs, opts.typingHoldMaxMs ?? 20_000);
+    this.typingStepMinMs = Math.max(10, opts.typingStepMinMs ?? 3500);
+    this.typingStepMaxMs = Math.max(this.typingStepMinMs, opts.typingStepMaxMs ?? 5500);
+    this.isPeerTyping = opts.isPeerTyping ?? null;
+    this.random = opts.random ?? Math.random;
   }
 
-  push(key: string, item: T): void {
-    if (this.debounceMs === 0) {
+  markBusy(key: string): void {
+    this.busy.add(key);
+  }
+
+  markIdle(key: string): void {
+    this.busy.delete(key);
+    this.lastFlushAt.set(key, Date.now());
+    const buf = this.buffers.get(key);
+    if (buf && buf.length > 0 && !this.timers.has(key)) {
+      this.schedule(key, this.debounceMs);
+    }
+  }
+
+  push(key: string, item: T, opts: { urgent?: boolean; delayMs?: number } = {}): void {
+    const requestedDelay = opts.delayMs;
+    if (opts.urgent && !this.busy.has(key) && !this.timers.has(key)) {
+      this.lastFlushAt.set(key, Date.now());
+      void this.onFlush(key, [item]);
+      return;
+    }
+    if (requestedDelay === 0 && this.debounceMs === 0 && !this.busy.has(key)) {
+      this.lastFlushAt.set(key, Date.now());
       void this.onFlush(key, [item]);
       return;
     }
 
     const now = Date.now();
-    const last = this.lastFlushAt.get(key) ?? 0;
-    const hasPending = this.timers.has(key);
-
-    // Leading edge: quiet room -> immediate flush!
-    if (!hasPending && now - last >= this.debounceMs) {
-      this.lastFlushAt.set(key, now);
-      void this.onFlush(key, [item]);
-      return;
-    }
-
-    // Trailing window: buffer and reset timer.
     const buf = this.buffers.get(key) ?? [];
+    if (buf.length === 0) this.firstBufferedAt.set(key, now);
     buf.push(item);
     this.buffers.set(key, buf);
 
+    if (!this.busy.has(key)) {
+      const waitMs = opts.urgent
+        ? Math.min(250, this.debounceMs)
+        : Math.max(0, requestedDelay ?? this.debounceMs);
+      this.schedule(key, waitMs);
+    }
+  }
+
+  private schedule(key: string, delayMs: number): void {
     const existing = this.timers.get(key);
     if (existing) clearTimeout(existing);
-
     const timer = setTimeout(() => {
-      this.timers.delete(key);
-      const items = this.buffers.get(key) ?? [];
-      this.buffers.delete(key);
-      if (items.length > 0) {
+      void (async () => {
+        this.timers.delete(key);
+        if (this.busy.has(key)) return;
+        const items = this.buffers.get(key) ?? [];
+        if (items.length === 0) {
+          this.firstBufferedAt.delete(key);
+          return;
+        }
+        const now = Date.now();
+        const waited = now - (this.firstBufferedAt.get(key) ?? now);
+        let peerTyping = false;
+        if (this.isPeerTyping) {
+          try {
+            peerTyping = Boolean(await this.isPeerTyping(key));
+          } catch {
+            peerTyping = false;
+          }
+        }
+        if (peerTyping && waited < this.typingHoldMaxMs) {
+          const remaining = this.typingHoldMaxMs - waited;
+          const step = Math.round(
+            this.typingStepMinMs + this.random() * (this.typingStepMaxMs - this.typingStepMinMs),
+          );
+          this.schedule(key, Math.max(10, Math.min(step, remaining)));
+          return;
+        }
+        this.buffers.delete(key);
+        this.firstBufferedAt.delete(key);
         this.lastFlushAt.set(key, Date.now());
         void this.onFlush(key, items);
-      }
-    }, this.debounceMs);
+      })();
+    }, delayMs);
     this.timers.set(key, timer);
   }
 
@@ -538,6 +731,8 @@ export class GroupCoalescer<T> {
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     this.buffers.clear();
+    this.firstBufferedAt.clear();
+    this.busy.clear();
   }
 }
 

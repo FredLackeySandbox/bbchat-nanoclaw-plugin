@@ -42,15 +42,19 @@ import {
   BurstGuard,
   GroupCoalescer,
   cleanReplyText,
+  computeStaggerDelayMs,
   extractMentionedHandles,
   extractMessageText,
+  extractReactionDirective,
   formatMembersSummary,
   formatRoomContext,
+  isDirectMention,
   isInternalNotice,
   isMentioned,
   isNoReply,
   markdownToRichText,
   normalizeIsoTimestamp,
+  type BbChatActiveTyper,
   type BbChatChannel,
   type BbChatMessage,
   type BbChatUser,
@@ -65,6 +69,9 @@ const ENV_KEYS = [
   'BBCHAT_CHANNEL_MODE',
   'BBCHAT_AUTO_JOIN_THREADS',
   'BBCHAT_GROUP_DEBOUNCE_MS',
+  'BBCHAT_STAGGER_MIN_MS',
+  'BBCHAT_STAGGER_MAX_MS',
+  'BBCHAT_TYPING_HOLD_MAX_MS',
   'BBCHAT_MAX_BURST_REPLIES',
   'BBCHAT_HISTORY_LIMIT',
   'BBCHAT_AUTO_WIRE_AGENT',
@@ -94,6 +101,9 @@ interface BbChatConfig {
   channelMode: 'mention' | 'organic' | 'always';
   autoJoinThreads: boolean;
   groupDebounceMs: number;
+  staggerMinMs: number;
+  staggerMaxMs: number;
+  typingHoldMaxMs: number;
   maxBurstReplies: number;
   historyLimit: number;
   autoWireAgent: string;
@@ -107,7 +117,9 @@ interface PendingGroupMessage {
   body: string;
   mentionedHandles: string[];
   isMention: boolean;
+  isDirectMention: boolean;
   threadRootId: string | null;
+  createdAt: string;
 }
 
 function readConfig(): BbChatConfig | null {
@@ -121,6 +133,10 @@ function readConfig(): BbChatConfig | null {
 
   const rawGroupDm = get('BBCHAT_GROUP_DM_MODE').toLowerCase();
   const rawChannel = get('BBCHAT_CHANNEL_MODE').toLowerCase();
+  const parseNonNeg = (raw: string, fallback: number): number => {
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+  };
 
   return {
     baseUrl,
@@ -130,8 +146,11 @@ function readConfig(): BbChatConfig | null {
     channelMode:
       rawChannel === 'organic' || rawChannel === 'always' ? rawChannel : 'mention',
     autoJoinThreads: get('BBCHAT_AUTO_JOIN_THREADS').toLowerCase() !== 'false',
-    groupDebounceMs: Math.max(0, Number.parseInt(get('BBCHAT_GROUP_DEBOUNCE_MS') || '2500', 10) || 2500),
-    maxBurstReplies: Math.max(0, Number.parseInt(get('BBCHAT_MAX_BURST_REPLIES') || '4', 10) || 4),
+    groupDebounceMs: parseNonNeg(get('BBCHAT_GROUP_DEBOUNCE_MS'), 2500),
+    staggerMinMs: parseNonNeg(get('BBCHAT_STAGGER_MIN_MS'), 2000),
+    staggerMaxMs: parseNonNeg(get('BBCHAT_STAGGER_MAX_MS'), 10_000),
+    typingHoldMaxMs: parseNonNeg(get('BBCHAT_TYPING_HOLD_MAX_MS'), 20_000),
+    maxBurstReplies: parseNonNeg(get('BBCHAT_MAX_BURST_REPLIES'), 4),
     historyLimit: Math.max(1, Number.parseInt(get('BBCHAT_HISTORY_LIMIT') || '15', 10) || 15),
     autoWireAgent: get('BBCHAT_AUTO_WIRE_AGENT'),
   };
@@ -163,12 +182,83 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
   const initializedSessions = new Map<string, string>();
   const seenMessageIds = new Set<string>();
   const wiredPlatformIds = new Set<string>();
+  const lastSpokeAt = new Map<string, number>();
+  const peerTyping = new Map<string, Map<string, number>>();
+  const lastInboundMsgIdByRoom = new Map<string, string>();
+
+  function parseRoomKey(roomKey: string): { channelId: string; threadRootId: string | null } {
+    const idx = roomKey.indexOf(':thread:');
+    if (idx === -1) return { channelId: roomKey, threadRootId: null };
+    return { channelId: roomKey.slice(0, idx), threadRootId: roomKey.slice(idx + 8) || null };
+  }
+
+  function makeRoomKey(channelId: string, threadRootId: string | null): string {
+    return threadRootId ? `${channelId}:thread:${threadRootId}` : channelId;
+  }
+
+  async function getActiveTypers(
+    channelId: string,
+    threadRootId: string | null = null,
+  ): Promise<BbChatActiveTyper[]> {
+    const qs = threadRootId ? `?thread_root_id=${encodeURIComponent(threadRootId)}` : '';
+    const raw = await api<{ typers?: BbChatActiveTyper[] }>(
+      'GET',
+      `/v1/channels/${encodeURIComponent(channelId)}/typing${qs}`,
+    );
+    return Array.isArray(raw?.typers) ? raw.typers : [];
+  }
+
+  async function sendTypingIndicator(
+    channelId: string,
+    threadRootId: string | null = null,
+  ): Promise<void> {
+    try {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: 'typing',
+            channel_id: channelId,
+            thread_root_id: threadRootId ?? null,
+          }),
+        );
+        return;
+      }
+    } catch {
+      /* fallback to REST */
+    }
+    await api('POST', `/v1/channels/${encodeURIComponent(channelId)}/typing`, {
+      thread_root_id: threadRootId ?? null,
+    }).catch(() => {});
+  }
+
+  async function isPeerTyping(roomKey: string): Promise<boolean> {
+    const m = peerTyping.get(roomKey);
+    if (m) {
+      const now = Date.now();
+      for (const [uid, exp] of m.entries()) {
+        if (exp <= now) m.delete(uid);
+      }
+      if (m.size > 0) return true;
+      peerTyping.delete(roomKey);
+    }
+    try {
+      const { channelId, threadRootId } = parseRoomKey(roomKey);
+      const typers = await getActiveTypers(channelId, threadRootId);
+      return typers.some((t) => String(t.user_id) !== selfUser?.id);
+    } catch {
+      return false;
+    }
+  }
 
   const burstGuard = new BurstGuard(cfg.maxBurstReplies, 60_000);
   const coalescer = new GroupCoalescer<PendingGroupMessage>(
     cfg.groupDebounceMs,
     async (roomKey, items) => {
       await flushGroupBatch(roomKey, items);
+    },
+    {
+      typingHoldMaxMs: cfg.typingHoldMaxMs,
+      isPeerTyping,
     },
   );
 
@@ -376,6 +466,56 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
     }
   }
 
+  async function fetchLiveRoomSnapshot(
+    channelId: string,
+    threadRootId: string | null,
+    excludeIds: Set<string>,
+    oldestCreatedAt: string,
+  ): Promise<{ roomUpdateLines: string[]; activeTypers: string[] }> {
+    let roomUpdateLines: string[] = [];
+    let activeTypers: string[] = [];
+    try {
+      const [msgs, typers] = await Promise.all([
+        threadRootId
+          ? api<{ message?: BbChatMessage; replies?: BbChatMessage[] }>(
+              'GET',
+              `/v1/messages/${encodeURIComponent(threadRootId)}?include_thread=true`,
+            ).then((d) => [
+              ...(d?.message ? [d.message] : []),
+              ...(Array.isArray(d?.replies) ? d.replies : []),
+            ])
+          : api<BbChatMessage[] | { messages?: BbChatMessage[]; items?: BbChatMessage[] }>(
+              'GET',
+              `/v1/channels/${encodeURIComponent(channelId)}/messages?limit=15`,
+            ).then((raw) => (Array.isArray(raw) ? raw : raw?.messages ?? raw?.items ?? [])),
+        getActiveTypers(channelId, threadRootId).catch(() => []),
+      ]);
+
+      const recent = msgs
+        .filter((m) => m?.id && !excludeIds.has(String(m.id)))
+        .filter(
+          (m) => !oldestCreatedAt || !m.created_at || String(m.created_at) >= oldestCreatedAt,
+        )
+        .sort((a, b) => String(a.created_at ?? '').localeCompare(String(b.created_at ?? '')));
+
+      roomUpdateLines = recent
+        .slice(-8)
+        .map((m) => {
+          const txt = extractMessageText(m).trim();
+          if (!txt || isInternalNotice(txt)) return '';
+          return `- ${formatUser(m.author_id ?? m.sender_id ?? '')}: ${txt}`;
+        })
+        .filter(Boolean);
+
+      activeTypers = typers
+        .filter((t) => String(t.user_id) !== selfUser?.id)
+        .map((t) => `${t.display_name || t.handle} (@${t.handle})`);
+    } catch {
+      /* ignore snapshot failure */
+    }
+    return { roomUpdateLines, activeTypers };
+  }
+
   async function dispatchToNanoClaw(
     channel: BbChatChannel,
     threadRootId: string | null,
@@ -389,10 +529,13 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
     isGroup: boolean,
     excludeBackfillIds: Set<string>,
     isBatch = false,
+    oldestCreatedAt = '',
   ): Promise<void> {
     if (!setupCfg || !selfUser) return;
     const platformId = toPlatformId(channel.id);
     const chName = channelDisplayName(channel);
+    const roomKey = makeRoomKey(channel.id, threadRootId);
+    lastInboundMsgIdByRoom.set(roomKey, msgId);
 
     setupCfg.onMetadata(platformId, chName, isGroup);
     await ensureAutoWired(platformId, chName, isGroup);
@@ -401,8 +544,12 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
       ? await fetchBackfillLines(channel.id, threadRootId, excludeBackfillIds)
       : [];
 
+    const { roomUpdateLines, activeTypers } = isGroup
+      ? await fetchLiveRoomSnapshot(channel.id, threadRootId, excludeBackfillIds, oldestCreatedAt)
+      : { roomUpdateLines: [], activeTypers: [] };
+
     const participants = participantLabels(channel);
-    const sessionKey = threadRootId ? `${channel.id}:thread:${threadRootId}` : channel.id;
+    const sessionKey = roomKey;
     const membersSig = formatMembersSummary(participants);
     const prevSig = initializedSessions.get(sessionKey);
     const isSessionInit = prevSig === undefined;
@@ -422,11 +569,15 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
           threadRootId,
           body,
           historyLines,
+          roomUpdateLines,
+          activeTypers,
           isBatch,
           isSessionInit,
           membersUpdated,
         })
       : body;
+
+    void sendTypingIndicator(channel.id, threadRootId);
 
     await setupCfg.onInbound(platformId, threadRootId, {
       id: msgId,
@@ -449,6 +600,7 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
     if (items.length === 0) return;
     const last = items[items.length - 1]!;
     const excludeIds = new Set(items.map((i) => i.msg.id));
+    const oldestCreatedAt = items.map((i) => i.createdAt).filter(Boolean).sort()[0] ?? '';
 
     if (items.length === 1) {
       await dispatchToNanoClaw(
@@ -463,6 +615,8 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
         normalizeIsoTimestamp(last.msg.created_at),
         true,
         excludeIds,
+        false,
+        oldestCreatedAt,
       );
       return;
     }
@@ -483,6 +637,7 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
       true,
       excludeIds,
       true,
+      oldestCreatedAt,
     );
   }
 
@@ -534,13 +689,16 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
     }
     const threadRootId = msg.thread_root_id ?? null;
     const mentionedHandles = extractMentionedHandles(body);
-    const mentioned = isMentioned(body, selfUser.handle);
+    const directMention = isDirectMention(body, selfUser.handle, msg.body, selfUser.id);
+    const mentioned = directMention || isMentioned(body, selfUser.handle, msg.body, selfUser.id);
     const isGroup = !isDirectKind(channel.kind);
 
     if (!shouldWake(channel, threadRootId, mentioned)) return;
 
     const senderLabel = formatUser(authorId);
     const timestamp = normalizeIsoTimestamp(msg.created_at);
+    const roomKey = makeRoomKey(channel.id, threadRootId);
+    peerTyping.get(roomKey)?.delete(authorId);
 
     // Direct 1-on-1 DM: dispatch immediately, no group coalescing needed.
     if (!isGroup) {
@@ -560,18 +718,31 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
       return;
     }
 
-    // Group DM or Channel: leading-edge + trailing coalescer.
-    const roomKey = `${channel.id}:${threadRootId ?? 'main'}`;
-    coalescer.push(roomKey, {
-      msg,
-      channel,
-      senderLabel,
-      senderId: authorId,
-      body,
-      mentionedHandles,
-      isMention: mentioned,
-      threadRootId,
+    // Group DM or Channel: staggered jitter + active-typer-aware coalescer.
+    const recentlyParticipated = Date.now() - (lastSpokeAt.get(roomKey) ?? 0) < 300_000;
+    const delayMs = computeStaggerDelayMs({
+      isDirect: false,
+      isDirectMention: directMention,
+      recentlyParticipated,
+      minMs: cfg.staggerMinMs,
+      maxMs: cfg.staggerMaxMs,
     });
+    coalescer.push(
+      roomKey,
+      {
+        msg,
+        channel,
+        senderLabel,
+        senderId: authorId,
+        body,
+        mentionedHandles,
+        isMention: mentioned,
+        isDirectMention: directMention,
+        threadRootId,
+        createdAt: String(msg.created_at ?? ''),
+      },
+      { urgent: directMention, delayMs },
+    );
   }
 
   function scheduleReconnect(): void {
@@ -616,6 +787,21 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
           void handleMessageCreated(payload.message as BbChatMessage).catch((err) =>
             log.error('bbchat: error handling message_created', { err: String(err) }),
           );
+        } else if (
+          eventType === 'typing_started' &&
+          typeof payload.channel_id === 'string' &&
+          typeof payload.user_id === 'string' &&
+          payload.user_id !== selfUser?.id
+        ) {
+          const rk = makeRoomKey(
+            payload.channel_id,
+            typeof payload.thread_root_id === 'string' && payload.thread_root_id
+              ? payload.thread_root_id
+              : null,
+          );
+          const m = peerTyping.get(rk) ?? new Map<string, number>();
+          m.set(payload.user_id, Date.now() + 5500);
+          peerTyping.set(rk, m);
         } else if (eventType === 'channel_upserted' && payload.channel && typeof payload.channel === 'object') {
           const ch = payload.channel as BbChatChannel;
           if (ch.id) channelsById.set(ch.id, ch);
@@ -713,7 +899,28 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
         message.content && typeof message.content === 'object'
           ? (message.content as Record<string, unknown>)
           : { text: String(message.content ?? '') };
-      const rawText = typeof contentObj.text === 'string' ? contentObj.text : '';
+      let rawText = typeof contentObj.text === 'string' ? contentObj.text : '';
+      const roomKey = makeRoomKey(channelId, threadId);
+
+      const { reaction, remainingText } = extractReactionDirective(rawText);
+      if (reaction) {
+        const targetMsgId = lastInboundMsgIdByRoom.get(roomKey);
+        if (targetMsgId) {
+          await api('POST', `/v1/messages/${encodeURIComponent(targetMsgId)}/reactions`, {
+            emoji: reaction.emoji,
+            shortcode: reaction.shortcode,
+          }).catch(() => {});
+        }
+        if (!remainingText || isNoReply(remainingText)) {
+          log.info('bbchat: handled reaction-only directive', {
+            channelId,
+            threadId,
+            emoji: reaction.emoji,
+          });
+          return undefined;
+        }
+        rawText = remainingText;
+      }
 
       if (isNoReply(rawText)) {
         log.info('bbchat: suppressed NO_REPLY turn', { channelId, threadId });
@@ -731,7 +938,6 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
       const text = cleanReplyText(rawText);
       const ch = channelsById.get(channelId);
       const isGroup = ch ? !isDirectKind(ch.kind) : true;
-      const roomKey = `${channelId}:${threadId ?? 'main'}`;
 
       if (isGroup && !burstGuard.allow(roomKey)) {
         log.warn('bbchat: burst circuit-breaker tripped — suppressing reply', {
@@ -756,6 +962,7 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
         payload,
       );
       const msg = 'message' in sent && sent.message ? sent.message : (sent as BbChatMessage);
+      lastSpokeAt.set(roomKey, Date.now());
 
       if (threadId) {
         participatedThreads.add(`${channelId}:${threadId}`);
@@ -778,9 +985,9 @@ export function createBbChatAdapter(cfg: BbChatConfig): ChannelAdapter {
       return msg?.id;
     },
 
-    async setTyping(platformId: string): Promise<void> {
+    async setTyping(platformId: string, threadId: string | null = null): Promise<void> {
       const channelId = stripPlatformPrefix(platformId);
-      await api('POST', `/v1/channels/${encodeURIComponent(channelId)}/typing`, {}).catch(() => {});
+      await sendTypingIndicator(channelId, threadId);
     },
 
     async syncConversations(): Promise<ConversationInfo[]> {

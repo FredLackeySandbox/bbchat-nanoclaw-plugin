@@ -90,7 +90,15 @@ function loadSystemPrompt(spec: SessionSpec): string {
     }
   }
 
-  // Always include bundled bbchat-nanoclaw-skill etiquette instructions if present
+  // Always include canonical bbchat-etiquette + bbchat-nanoclaw-skill instructions if present
+  const etiquettePath = path.resolve(process.cwd(), 'container', 'skills', 'bbchat-etiquette', 'SKILL.md');
+  if (fs.existsSync(etiquettePath)) {
+    const etiquetteText = fs.readFileSync(etiquettePath, 'utf8').trim();
+    if (etiquetteText && !sections.some((s) => s.includes('Read the Room Before Speaking'))) {
+      sections.push(etiquetteText);
+    }
+  }
+
   const skillPath = path.resolve(process.cwd(), 'container', 'skills', 'bbchat-nanoclaw-skill', 'SKILL.md');
   if (fs.existsSync(skillPath)) {
     const skillText = fs.readFileSync(skillPath, 'utf8').trim();

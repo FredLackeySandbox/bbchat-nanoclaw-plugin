@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 
 import {
   BurstGuard,
   GroupCoalescer,
   cleanReplyText,
+  computeStaggerDelayMs,
   extractMentionedHandles,
   extractMessageText,
+  extractReactionDirective,
   formatRoomContext,
+  isDirectMention,
   isInternalNotice,
   isMentioned,
   isNoReply,
@@ -61,14 +66,69 @@ describe('bbchat-core helpers', () => {
     );
   });
 
-  it('detects mentions and broadcast handles', () => {
+  it('distinguishes direct handle/AST mentions from broadcast mentions', () => {
     assert.deepEqual(extractMentionedHandles('Hey @Edsger and @barbara!'), ['edsger', 'barbara']);
+    assert.equal(isDirectMention('Hey @edsger can you review?', 'edsger'), true);
+    assert.equal(
+      isDirectMention('Hey!', 'edsger', { blocks: [{ type: 'mention', user_id: 'u-edsger' }] }, 'u-edsger'),
+      true,
+    );
+    assert.equal(isDirectMention('Attention @channel please', 'edsger'), false);
+    assert.equal(isDirectMention('Attention @here please', 'edsger'), false);
+    assert.equal(isDirectMention('Attention @everyone please', 'edsger'), false);
+
     assert.equal(isMentioned('Hey @edsger can you review?', 'edsger'), true);
     assert.equal(isMentioned('Attention @channel please', 'edsger'), true);
     assert.equal(isMentioned('Hey @barbara only', 'edsger'), false);
   });
 
-  it('formats compact session-init + lightweight turn envelopes', () => {
+  it('computes staggered jitter delays (0ms for DM/direct mention, staggered otherwise)', () => {
+    assert.equal(computeStaggerDelayMs({ isDirect: true, isDirectMention: false }), 0);
+    assert.equal(computeStaggerDelayMs({ isDirect: false, isDirectMention: true }), 0);
+    assert.equal(
+      computeStaggerDelayMs({
+        isDirect: false,
+        isDirectMention: false,
+        recentlyParticipated: true,
+        random: () => 0.5,
+      }),
+      2350,
+    );
+    assert.equal(
+      computeStaggerDelayMs({
+        isDirect: false,
+        isDirectMention: false,
+        recentlyParticipated: false,
+        minMs: 2000,
+        maxMs: 10000,
+        random: () => 0,
+      }),
+      2000,
+    );
+    assert.equal(
+      computeStaggerDelayMs({
+        isDirect: false,
+        isDirectMention: false,
+        recentlyParticipated: false,
+        minMs: 2000,
+        maxMs: 10000,
+        random: () => 1,
+      }),
+      10000,
+    );
+  });
+
+  it('extracts [[REACT:...]] directives cleanly', () => {
+    const r1 = extractReactionDirective('[[REACT:👍]]');
+    assert.deepEqual(r1.reaction, { emoji: '👍', shortcode: 'thumbsup' });
+    assert.equal(r1.remainingText, '');
+
+    const r2 = extractReactionDirective('[[REACT:eyes]] Looking now');
+    assert.deepEqual(r2.reaction, { emoji: '👀', shortcode: 'eyes' });
+    assert.equal(r2.remainingText, 'Looking now');
+  });
+
+  it('formats compact session-init, live room updates, and active typers', () => {
     const init = formatRoomContext({
       selfName: 'Edsger Dijkstra',
       selfHandle: 'edsger',
@@ -97,30 +157,64 @@ describe('bbchat-core helpers', () => {
       mentionedHandles: [],
       threadRootId: null,
       body: 'Hi Alice!',
+      roomUpdateLines: ['- Alice (@alice): Thanks Barbara!'],
+      activeTypers: ['Grace Hopper (@grace)'],
       isSessionInit: false,
       membersUpdated: false,
     });
-    assert.equal(delta, 'Barbara Liskov (@barbara): Hi Alice!');
+    assert.ok(delta.includes('[room activity while you waited]'));
+    assert.ok(delta.includes('- Alice (@alice): Thanks Barbara!'));
+    assert.ok(delta.includes('[[REACT:👍]]'));
+    assert.ok(delta.includes('[currently typing: Grace Hopper (@grace)]'));
   });
 
-  it('coalesces leading-edge immediately and trailing bursts into one batch', async () => {
+  it('staggers non-direct messages, defers while peers type, and flushes urgent mentions immediately', async () => {
     const batches = [];
-    const coalescer = new GroupCoalescer(60, (_key, items) => {
-      batches.push(items);
-    });
+    let typing = true;
+    let polls = 0;
+    const coalescer = new GroupCoalescer(
+      40,
+      (_key, items) => {
+        batches.push(items);
+      },
+      {
+        typingHoldMaxMs: 300,
+        typingStepMinMs: 30,
+        typingStepMaxMs: 35,
+        isPeerTyping: async () => {
+          polls += 1;
+          if (polls >= 2) typing = false;
+          return typing;
+        },
+      },
+    );
 
-    coalescer.push('room1', 'msg-1'); // leading edge -> immediate
+    // Non-direct broadcast/ambient message must NOT fire immediately at 0ms
+    coalescer.push('room1', 'msg-1', { urgent: false, delayMs: 40 });
+    assert.equal(batches.length, 0);
+
+    // Still deferred while peer is typing
+    await new Promise((r) => setTimeout(r, 55));
+    assert.equal(batches.length, 0);
+
+    // Coalesces follow-up and flushes once peer stops typing
+    coalescer.push('room1', 'msg-2', { urgent: false, delayMs: 40 });
+    await new Promise((r) => setTimeout(r, 120));
     assert.equal(batches.length, 1);
-    assert.deepEqual(batches[0], ['msg-1']);
+    assert.deepEqual(batches[0], ['msg-1', 'msg-2']);
 
-    coalescer.push('room1', 'msg-2'); // trailing
-    coalescer.push('room1', 'msg-3'); // trailing
-    assert.equal(batches.length, 1);
-
-    await new Promise((r) => setTimeout(r, 95));
+    // Direct mention (urgent) flushes immediately
+    coalescer.push('room2', 'msg-urgent', { urgent: true, delayMs: 0 });
     assert.equal(batches.length, 2);
-    assert.deepEqual(batches[1], ['msg-2', 'msg-3']);
+    assert.deepEqual(batches[1], ['msg-urgent']);
     coalescer.clear();
+  });
+
+  it('bundles canonical bbchat-etiquette skill alongside bbchat-nanoclaw-skill', () => {
+    const baseDir = path.dirname(new URL(import.meta.url).pathname);
+    const etiq = fs.readFileSync(path.resolve(baseDir, '../skills/bbchat-etiquette/SKILL.md'), 'utf8');
+    assert.ok(etiq.includes('name: bbchat-etiquette'));
+    assert.ok(etiq.includes('Read the Room'));
   });
 
   it('normalizes microsecond timestamps to strict JS ISO-8601 UTC and builds RichText AST', () => {
